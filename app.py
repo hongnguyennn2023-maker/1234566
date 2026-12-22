@@ -1,63 +1,35 @@
-import io
-import math
-import numpy as np
-import pandas as pd
-import streamlit as st
-import matplotlib.pyplot as plt
+            "Trạng thái sơ bộ": "ĐẠT" if ratio <= 1.0 else "KHÔNG ĐẠT",
+        })
+    return u, R, pd.DataFrame(rows)
 
-st.set_page_config(page_title="Khung & Vì kèo 2D (MVP)", layout="wide")
-st.title("Tính sơ bộ khung, vì kèo & mái sảnh Consol 2D")
-st.caption("Bản MVP hỗ trợ tính toán nội bộ; liên kết bán cứng/khớp chỉ là mô hình hóa độ cứng xoay tương đương.")
+nodes, elems, support_nodes, tip_node = build_model()
+try:
+    u, R, df_res = solve_frame(nodes, elems, support_nodes)
+except (np.linalg.LinAlgError, ValueError) as exc:
+    st.error(f"Không thể phân tích mô hình: {exc}")
+    st.stop()
 
-ROOF_TYPES = {
-    "Tôn thép thường (1 lớp)": 78.5,
-    "Tôn PU cách nhiệt (ước tính kèm xốp)": 0.12,
-    "Kính cường lực / Kính dán": 25.0,
-    "Tấm Polycarbonate": 12.0,
-}
+c1, c2, c3, c4 = st.columns(4)
+if struct_type == "Mái sảnh Consol (có thanh chống)":
+    c1.metric("Độ võng đầu vươn (mm)", f"{abs(u[3*tip_node+1])*1e3:.1f}")
+    c2.metric("Phản lực đứng chân cột (kN)", f"{abs(R[1])/1e3:.1f}")
+    c3.metric("Mô-men chân cột (kN.m)", f"{abs(R[2])/1e3:.1f}")
+else:
+    c1.metric("Chuyển vị ngang đỉnh cột (mm)", f"{max(abs(u[3]), abs(u[9]))*1e3:.1f}")
+    c2.metric("Phản lực đứng chân cột (kN)", f"{abs(R[1])/1e3:.1f} / {abs(R[7])/1e3:.1f}")
+    c3.metric("Mô-men chân cột (kN.m)", f"{abs(R[2])/1e3:.1f} / {abs(R[8])/1e3:.1f}")
+c4.metric("Tỷ số lớn nhất", f"{df_res['Tỷ số sơ bộ'].max() if len(df_res) else 0:.2f}")
 
-BASE_JOINT_PRESETS = {
-    "Ngàm - Hàn kín / Chôn BTCT": ("fixed", 1.0),
-    "Ngàm - Bản đế dày + bu lông neo nhiều hàng": ("fixed", 1.0),
-    "Bán cứng - Bản đế + bu lông neo": ("semi", 0.30),
-    "Khớp - Bản đế + bu lông neo cụm sát tim": ("pinned", 0.0),
-}
+scale = st.slider("Hệ số phóng đại biến dạng", 5, 200, 40)
+fig, ax = plt.subplots(figsize=(10, 4.5))
+for n1, n2, *_ in elems:
+    ax.plot([nodes[n1,0], nodes[n2,0]], [nodes[n1,1], nodes[n2,1]], "--", color="gray", lw=1)
+    x1d, y1d = nodes[n1,0] + u[3*n1]*scale, nodes[n1,1] + u[3*n1+1]*scale
+    x2d, y2d = nodes[n2,0] + u[3*n2]*scale, nodes[n2,1] + u[3*n2+1]*scale
+    ax.plot([x1d, x2d], [y1d, y2d], "-", color="#1f77b4", lw=2)
+ax.set_aspect("equal", adjustable="datalim")
+ax.grid(True, linestyle=":")
+ax.set_xlabel("X (m)"); ax.set_ylabel("Z (m)")
+st.pyplot(fig)
 
-EAVE_JOINT_PRESETS = {
-    "Cứng (Hàn kín / Mặt bích bu lông dày)": 1.0,
-    "Bán cứng (Bu lông bản mã)": 0.25,
-    "Khớp (Tai treo / Bu lông 1 hàng)": 1e-4,
-}
-
-WEB_JOINT_PRESETS = {
-    "Khớp 2 đầu (bu lông / bản mã)": 1e-5,
-    "Bán cứng (hàn / bu lông có độ cứng xoay)": 0.15,
-    "Hàn cứng (liên kết nút kín)": 1.0,
-}
-
-def calc_section_props(kind, **params):
-    if kind == "Ống tròn (D x t)":
-        D = float(params["D_mm"])
-        t = min(float(params["t_mm"]), D / 2.01)
-        d_in = max(0.0, D - 2.0 * t)
-        A_mm2 = math.pi / 4.0 * (D**2 - d_in**2)
-        I_mm4 = math.pi / 64.0 * (D**4 - d_in**4)
-        W_mm3 = I_mm4 / max(D / 2.0, 1e-6)
-        return {"name": f"D{D:g}x{t:g}", "area_cm2": A_mm2/100, "ix_cm4": I_mm4/1e4, "wx_cm3": W_mm3/1e3}
-    if kind == "Hộp chữ nhật (B x H x t)":
-        B = float(params["B_mm"])
-        H = float(params["H_mm"])
-        t = min(float(params["t_mm"]), B / 2.01, H / 2.01)
-        b_in = max(0.0, B - 2*t)
-        h_in = max(0.0, H - 2*t)
-        A_mm2 = B*H - b_in*h_in
-        I_mm4 = (B*H**3 - b_in*h_in**3) / 12.0
-        W_mm3 = I_mm4 / max(H / 2.0, 1e-6)
-        return {"name": f"{B:g}x{H:g}x{t:g}", "area_cm2": A_mm2/100, "ix_cm4": I_mm4/1e4, "wx_cm3": W_mm3/1e3}
-    if kind == "Thép góc đều cạnh (V b x t)":
-        b = float(params["b_mm"])
-        t = min(float(params["t_mm"]), b * 0.45)
-        A_mm2 = max((2*b - t) * t, 1e-6)
-        y_bar = (b**2 * t + t**2 * (b - t)) / (2 * A_mm2)
-        I_mm4 = (t * (b - y_bar)**3 + b * y_bar**3 - (b - t) * (y_bar - t)**3) / 3.0
-        W_mm3 = I_mm4 / max(y_bar, b - y
+st.warning("Kết quả chỉ là kiểm tra ứng suất sơ bộ N-M theo mô hình 2D; chưa kiểm tra ổn định tổng thể/cục bộ, tương tác theo TCVN 5575:2024, liên kết, tải gió mái, tổ hợp tải trọng và giới hạn độ võng. Không dùng trực tiếp làm hồ sơ thiết kế.")

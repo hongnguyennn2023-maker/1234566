@@ -6,7 +6,7 @@ import streamlit as st
 import matplotlib.pyplot as plt
 
 st.set_page_config(page_title="Khung & Vì kèo 2D (MVP)", layout="wide")
-st.title("Tính sơ bộ khung & vì kèo 2D (Python + Streamlit)")
+st.title("Tính sơ bộ khung, vì kèo & mái sảnh Consol 2D")
 st.caption("Bản MVP hỗ trợ tính toán nội bộ; liên kết bán cứng/khớp chỉ là mô hình hóa độ cứng xoay tương đương.")
 
 ROOF_TYPES = {
@@ -19,7 +19,7 @@ ROOF_TYPES = {
 BASE_JOINT_PRESETS = {
     "Ngàm - Hàn kín / Chôn BTCT": ("fixed", 1.0),
     "Ngàm - Bản đế dày + bu lông neo nhiều hàng": ("fixed", 1.0),
-    "Bán cứng - Bản đế + bu lông neo (30% EI cột)": ("semi", 0.30),
+    "Bán cứng - Bản đế + bu lông neo": ("semi", 0.30),
     "Khớp - Bản đế + bu lông neo cụm sát tim": ("pinned", 0.0),
 }
 
@@ -39,27 +39,28 @@ def calc_section_props(kind, **params):
     if kind == "Ống tròn (D x t)":
         D = float(params["D_mm"])
         t = min(float(params["t_mm"]), D / 2.01)
-        d_in = D - 2.0 * t
+        d_in = max(0.0, D - 2.0 * t)
         A_mm2 = math.pi / 4.0 * (D**2 - d_in**2)
         I_mm4 = math.pi / 64.0 * (D**4 - d_in**4)
-        W_mm3 = I_mm4 / (D / 2.0)
+        W_mm3 = I_mm4 / max(D / 2.0, 1e-6)
         return {"name": f"D{D:g}x{t:g}", "area_cm2": A_mm2/100, "ix_cm4": I_mm4/1e4, "wx_cm3": W_mm3/1e3}
     if kind == "Hộp chữ nhật (B x H x t)":
         B = float(params["B_mm"])
         H = float(params["H_mm"])
         t = min(float(params["t_mm"]), B / 2.01, H / 2.01)
-        b_in, h_in = B - 2*t, H - 2*t
+        b_in = max(0.0, B - 2*t)
+        h_in = max(0.0, H - 2*t)
         A_mm2 = B*H - b_in*h_in
         I_mm4 = (B*H**3 - b_in*h_in**3) / 12.0
-        W_mm3 = I_mm4 / (H / 2.0)
+        W_mm3 = I_mm4 / max(H / 2.0, 1e-6)
         return {"name": f"{B:g}x{H:g}x{t:g}", "area_cm2": A_mm2/100, "ix_cm4": I_mm4/1e4, "wx_cm3": W_mm3/1e3}
     if kind == "Thép góc đều cạnh (V b x t)":
         b = float(params["b_mm"])
         t = min(float(params["t_mm"]), b * 0.45)
-        A_mm2 = (2*b - t) * t
+        A_mm2 = max((2*b - t) * t, 1e-6)
         y_bar = (b**2 * t + t**2 * (b - t)) / (2 * A_mm2)
         I_mm4 = (t * (b - y_bar)**3 + b * y_bar**3 - (b - t) * (y_bar - t)**3) / 3.0
-        W_mm3 = I_mm4 / max(y_bar, b - y_bar)
+        W_mm3 = I_mm4 / max(y_bar, b - y_bar, 1e-6)
         return {"name": f"V{b:g}x{t:g}", "area_cm2": A_mm2/100, "ix_cm4": I_mm4/1e4, "wx_cm3": W_mm3/1e3}
     return {
         "name": params.get("custom_name") or "Custom",
@@ -99,19 +100,50 @@ def section_ui(title, default_kind, default_vals, prefix, expanded=False):
         return sec
 
 with st.sidebar:
-    st.header("1. Dạng hệ kết cấu")
-    truss_type = st.selectbox(
+    st.header("1. Loại kết cấu & Hình học")
+    struct_type = st.selectbox(
         "Loại kết cấu",
-        ["Khung dầm đặc (1 thanh)", "Vì kèo chữ A (tam giác)", "Vì kèo vòm giàn (cung)"],
+        [
+            "Dầm / Khung 1 thanh (nhà xưởng nhỏ)",
+            "Mái sảnh Consol (có thanh chống)",
+            "Vì kèo chữ A (tam giác)",
+            "Vì kèo vòm giàn (cung)",
+        ],
     )
-    span_L = st.number_input("Nhịp L (m)", 2.0, 40.0, 8.78, 0.2)
-    height_H = st.number_input("Chiều cao cột H (m)", 1.5, 15.0, 2.86, 0.1)
-    ridge_rise = st.number_input("Chiều cao đỉnh / độ vồng kèo f (m)", 0.2, 10.0, 1.70, 0.1)
-    n_panels_half = st.slider("Số khoang mỗi nửa nhịp", 1, 6, 2)
+    height_H = st.number_input("Chiều cao cột H (m)", 1.5, 15.0, 2.90, 0.1)
     frame_spacing_B = st.number_input("Bước khung B (m)", 0.5, 15.0, 4.0, 0.5)
     fy_mpa = st.number_input("Cường độ thép Ry/fy (MPa)", 180.0, 450.0, 240.0, 5.0)
 
-    st.header("2. Liên kết cấu kiện")
+    # Tham số riêng theo từng loại kết cấu (chỉ hiện đúng thứ cần)
+    if struct_type == "Dầm / Khung 1 thanh (nhà xưởng nhỏ)":
+        span_L = st.number_input("Nhịp L (m)", 1.5, 40.0, 6.0, 0.5)
+        ridge_rise = 0.0
+        n_panels_half = 1
+        has_strut = False
+        has_truss_webs = False
+        strut_drop, strut_reach = 0.0, 0.0
+
+    elif struct_type == "Mái sảnh Consol (có thanh chống)":
+        span_L = st.number_input("Tầm vươn Consol L (m)", 0.8, 12.0, 4.80, 0.2)
+        ridge_rise = st.number_input("Độ vồng đầu vươn f (m)", 0.0, 4.0, 0.60, 0.1)
+        n_panels_half = st.slider("Số đốt dầm vươn", 2, 8, 4)
+        has_strut = st.checkbox("Có thanh chống xiên", value=True)
+        if has_strut:
+            strut_drop = st.number_input("Chân chống hạ xuống cột (m)", 0.4, max(0.5, height_H - 0.3), min(1.2, height_H * 0.4), 0.1)
+            strut_reach = st.slider("Đầu chống bám ra (% tầm vươn)", 0.25, 0.85, 0.55, 0.05)
+        else:
+            strut_drop, strut_reach = 0.0, 0.0
+        has_truss_webs = False
+
+    else:  # Vì kèo chữ A hoặc Vòm giàn
+        span_L = st.number_input("Nhịp L (m)", 2.0, 40.0, 8.78, 0.2)
+        ridge_rise = st.number_input("Chiều cao đỉnh / độ vồng f (m)", 0.3, 10.0, 1.70, 0.1)
+        n_panels_half = st.slider("Số khoang mỗi nửa nhịp", 1, 6, 2)
+        has_strut = False
+        has_truss_webs = True
+        strut_drop, strut_reach = 0.0, 0.0
+
+    st.header("2. Liên kết")
     base_joint_name = st.selectbox("Liên kết chân cột", list(BASE_JOINT_PRESETS.keys()), index=0)
     base_mode, base_ratio = BASE_JOINT_PRESETS[base_joint_name]
     if base_mode == "semi":
@@ -120,8 +152,11 @@ with st.sidebar:
     eave_joint_name = st.selectbox("Liên kết đỉnh cột – kèo/dầm", list(EAVE_JOINT_PRESETS.keys()), index=0)
     eave_factor = EAVE_JOINT_PRESETS[eave_joint_name]
 
-    web_joint_name = st.selectbox("Liên kết thanh bụng vì kèo", list(WEB_JOINT_PRESETS.keys()), index=0)
-    web_factor = WEB_JOINT_PRESETS[web_joint_name]
+    if has_strut or has_truss_webs:
+        web_joint_name = st.selectbox("Liên kết thanh chống / bụng", list(WEB_JOINT_PRESETS.keys()), index=0)
+        web_factor = WEB_JOINT_PRESETS[web_joint_name]
+    else:
+        web_factor = 1.0
 
     st.header("3. Tải trọng (tự tính)")
     roof_name = st.selectbox("Loại mái", list(ROOF_TYPES.keys()))
@@ -139,165 +174,70 @@ with st.sidebar:
 
     st.header("4. Tiết diện cấu kiện")
     col_sec = section_ui("Cột", "Ống tròn (D x t)", {"D_mm": 219, "t_mm": 6.0}, "col", expanded=True)
-    top_sec = section_ui("Cánh thượng / Dầm", "Thép góc đều cạnh (V b x t)", {"b_mm": 63, "t_mm": 6.0}, "top", expanded=True)
-    bot_sec = section_ui("Cánh hạ / Giằng dưới", "Thép góc đều cạnh (V b x t)", {"b_mm": 63, "t_mm": 6.0}, "bot")
-    web_sec = section_ui("Thanh bụng (chéo/đứng)", "Thép góc đều cạnh (V b x t)", {"b_mm": 50, "t_mm": 5.0}, "web")
+
+    if struct_type == "Dầm / Khung 1 thanh (nhà xưởng nhỏ)":
+        top_sec = section_ui("Dầm ngang (I/H/Hộp)", "Hộp chữ nhật (B x H x t)", {"B_mm": 200, "H_mm": 300, "t_mm": 4.0}, "top", expanded=True)
+        bot_sec = top_sec
+        web_sec = top_sec
+    elif struct_type == "Mái sảnh Consol (có thanh chống)":
+        top_sec = section_ui("Dầm Consol", "Hộp chữ nhật (B x H x t)", {"B_mm": 120, "H_mm": 200, "t_mm": 4.0}, "top", expanded=True)
+        bot_sec = top_sec
+        web_sec = section_ui("Thanh chống xiên", "Ống tròn (D x t)", {"D_mm": 90, "t_mm": 3.0}, "web", expanded=has_strut) if has_strut else top_sec
+    else:
+        top_sec = section_ui("Cánh thượng", "Thép góc đều cạnh (V b x t)", {"b_mm": 63, "t_mm": 6.0}, "top", expanded=True)
+        bot_sec = section_ui("Cánh hạ", "Thép góc đều cạnh (V b x t)", {"b_mm": 63, "t_mm": 6.0}, "bot")
+        web_sec = section_ui("Thanh bụng (đứng/chéo)", "Thép góc đều cạnh (V b x t)", {"b_mm": 50, "t_mm": 5.0}, "web")
 
 def build_model():
-    nodes = [[0.0, 0.0], [0.0, height_H], [span_L, 0.0], [span_L, height_H]]
-    elems = [
-        (0, 1, col_sec, "Cột trái", 1.0, 0.0, -h_wind*1e3),
-        (2, 3, col_sec, "Cột phải", 1.0, 0.0, 0.0),
-    ]
+    elems = []
+    if struct_type == "Mái sảnh Consol (có thanh chống)":
+        z_brace = max(0.3, min(height_H - 0.2, height_H - strut_drop)) if has_strut else height_H * 0.5
+        nodes = [[0.0, 0.0], [0.0, z_brace], [0.0, height_H]]
+        elems.append((0, 1, col_sec, "Cột dưới", 1.0, 0.0, -h_wind*1e3))
+        elems.append((1, 2, col_sec, "Cột trên", 1.0, 0.0, -h_wind*1e3))
 
-    if truss_type == "Khung dầm đặc (1 thanh)":
+        n = n_panels_half
+        beam_ids = [2]
+        for i in range(1, n + 1):
+            t_ratio = i / n
+            nodes.append([span_L * t_ratio, height_H + ridge_rise * math.sin(0.5 * math.pi * t_ratio)])
+            beam_ids.append(len(nodes) - 1)
+
+        for i in range(n):
+            n_a, n_b = beam_ids[i], beam_ids[i + 1]
+            dx = nodes[n_b][0] - nodes[n_a][0]
+            dz = nodes[n_b][1] - nodes[n_a][1]
+            seg_len = max(math.hypot(dx, dz), 1e-6)
+            q_seg = -q_beam * (dx / seg_len) * 1e3
+            elems.append((n_a, n_b, top_sec, "Dầm Consol", eave_factor if i == 0 else 1.0, 0.0, q_seg))
+
+        if has_strut:
+            brace_idx = max(1, min(n - 1, int(round(n * strut_reach))))
+            elems.append((1, beam_ids[brace_idx], web_sec, "Thanh chống", web_factor, 0.0, 0.0))
+        return np.array(nodes), elems, [0], beam_ids[-1]
+
+    nodes = [[0.0, 0.0], [0.0, height_H], [span_L, 0.0], [span_L, height_H]]
+    elems.append((0, 1, col_sec, "Cột trái", 1.0, 0.0, -h_wind*1e3))
+    elems.append((2, 3, col_sec, "Cột phải", 1.0, 0.0, 0.0))
+
+    if struct_type == "Dầm / Khung 1 thanh (nhà xưởng nhỏ)":
         elems.append((1, 3, top_sec, "Dầm ngang", eave_factor, 0.0, -q_beam*1e3))
-        return np.array(nodes), elems
+        return np.array(nodes), elems, [0, 2], 1
 
     n = n_panels_half
     top_ids, bot_ids = [], []
     for i in range(2*n + 1):
         x = span_L * i / (2*n)
         t_ratio = abs(i - n) / n
-        if truss_type == "Vì kèo chữ A (tam giác)":
-            z_top = height_H + ridge_rise * (1.0 - t_ratio)
-        else:
-            z_top = height_H + ridge_rise * math.sqrt(max(0.0, 1.0 - t_ratio**2))
+        z_top = height_H + ridge_rise * (1.0 - t_ratio if "chữ A" in struct_type else math.sqrt(max(0.0, 1.0 - t_ratio**2)))
         nodes.append([x, z_top])
         top_ids.append(len(nodes) - 1)
 
     for i in range(2*n + 1):
-        x = span_L * i / (2*n)
-        nodes.append([x, height_H])
+        nodes.append([span_L * i / (2*n), height_H])
         bot_ids.append(len(nodes) - 1)
 
-    elems.append((1, top_ids[0], top_sec, "Liên kết cột-kèo", eave_factor, 0.0, 0.0))
-    elems.append((3, top_ids[-1], top_sec, "Liên kết cột-kèo", eave_factor, 0.0, 0.0))
+    elems.append((1, top_ids[0], top_sec, "Nút cột-kèo trái", eave_factor, 0.0, 0.0))
+    elems.append((3, top_ids[-1], top_sec, "Nút cột-kèo phải", eave_factor, 0.0, 0.0))
 
-    for i in range(2*n):
-        dx = nodes[top_ids[i+1]][0] - nodes[top_ids[i]][0]
-        dz = nodes[top_ids[i+1]][1] - nodes[top_ids[i]][1]
-        seg_len = math.hypot(dx, dz)
-        q_seg = -q_beam * (dx / max(seg_len, 1e-6)) * 1e3
-        elems.append((top_ids[i], top_ids[i+1], top_sec, "Cánh thượng", 1.0, 0.0, q_seg))
-
-    for i in range(2*n):
-        elems.append((bot_ids[i], bot_ids[i+1], bot_sec, "Cánh hạ", 1.0, 0.0, 0.0))
-
-    for i in range(2*n + 1):
-        elems.append((bot_ids[i], top_ids[i], web_sec, "Thanh đứng", web_factor, 0.0, 0.0))
-    for i in range(n):
-        elems.append((bot_ids[i], top_ids[i+1], web_sec, "Thanh chéo", web_factor, 0.0, 0.0))
-    for i in range(n, 2*n):
-        elems.append((bot_ids[i+1], top_ids[i], web_sec, "Thanh chéo", web_factor, 0.0, 0.0))
-
-    return np.array(nodes), elems
-
-def solve_frame(nodes, elems):
-    E = 2.1e11
-    dof = 3 * len(nodes)
-    K = np.zeros((dof, dof))
-    F = np.zeros(dof)
-    cache = []
-
-    for n1, n2, sec, role, stiff_factor, q_ax, q_perp in elems:
-        x1, y1 = nodes[n1]
-        x2, y2 = nodes[n2]
-        dx, dy = x2 - x1, y2 - y1
-        Le = math.hypot(dx, dy)
-        c, s = dx / Le, dy / Le
-        A = sec["area_cm2"] * 1e-4
-        I = sec["ix_cm4"] * 1e-8
-
-        k1 = E * A / Le
-        I_eff = I * stiff_factor
-        k2, k3, k4, k5 = 12*E*I_eff/Le**3, 6*E*I_eff/Le**2, 4*E*I_eff/Le, 2*E*I_eff/Le
-
-        kl = np.array([
-            [ k1,  0,   0, -k1,  0,   0],
-            [  0, k2,  k3,   0, -k2,  k3],
-            [  0, k3,  k4,   0, -k3,  k5],
-            [-k1,  0,   0,  k1,  0,   0],
-            [  0,-k2, -k3,   0, k2, -k3],
-            [  0, k3,  k5,   0, -k3,  k4],
-        ])
-        T = np.array([
-            [ c, s, 0, 0, 0, 0],
-            [-s, c, 0, 0, 0, 0],
-            [ 0, 0, 1, 0, 0, 0],
-            [ 0, 0, 0, c, s, 0],
-            [ 0, 0, 0,-s, c, 0],
-            [ 0, 0, 0, 0, 0, 1],
-        ])
-        fe_l = np.array([q_ax*Le/2, q_perp*Le/2, q_perp*Le**2/12, q_ax*Le/2, q_perp*Le/2, -q_perp*Le**2/12])
-        kg = T.T @ kl @ T
-        fg = T.T @ fe_l
-        idx = [3*n1, 3*n1+1, 3*n1+2, 3*n2, 3*n2+1, 3*n2+2]
-        for i in range(6):
-            F[idx[i]] -= fg[i]
-            for j in range(6):
-                K[idx[i], idx[j]] += kg[i, j]
-        cache.append((role, sec, Le, kl, T, fe_l, idx))
-
-    # Gối chân cột trái (nút 0) và phải (nút 2)
-    fixed_dofs = [0, 1, 6, 7]
-    if base_mode == "fixed":
-        fixed_dofs += [2, 8]
-    elif base_mode == "semi":
-        I_col = col_sec["ix_cm4"] * 1e-8
-        k_rot = base_ratio * E * I_col / max(height_H, 0.5)
-        K[2, 2] += k_rot
-        K[8, 8] += k_rot
-
-    free_dofs = [i for i in range(dof) if i not in fixed_dofs]
-    u = np.zeros(dof)
-    u[free_dofs] = np.linalg.solve(K[np.ix_(free_dofs, free_dofs)], F[free_dofs])
-    R = K @ u + F
-
-    rows = []
-    for role, sec, Le, kl, T, fe_l, idx in cache:
-        fl = kl @ (T @ u[idx]) + fe_l
-        N_kN = max(abs(fl[0]), abs(fl[3])) / 1e3
-        M_kNm = max(abs(fl[2]), abs(fl[5])) / 1e3
-        A = sec["area_cm2"] * 1e-4
-        W = max(sec["wx_cm3"] * 1e-6, 1e-9)
-        sigma_mpa = (N_kN*1e3/A + M_kNm*1e3/W) / 1e6
-        ratio = sigma_mpa / (0.9 * fy_mpa)
-        rows.append({
-            "Nhóm": role,
-            "Tiết diện": sec["name"],
-            "L (m)": round(Le, 2),
-            "N_max (kN)": round(N_kN, 2),
-            "M_max (kN.m)": round(M_kNm, 2),
-            "Tỷ số": round(ratio, 2),
-            "Trạng thái": "ĐẠT" if ratio <= 1.0 else "KHÔNG ĐẠT",
-        })
-    return u, R, pd.DataFrame(rows)
-
-nodes, elems = build_model()
-u, R, df_res = solve_frame(nodes, elems)
-
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Chuyển vị ngang đỉnh cột (mm)", f"{max(abs(u[3]), abs(u[9]))*1e3:.1f}")
-c2.metric("Phản lực đứng chân cột (kN)", f"{abs(R[1])/1e3:.1f} / {abs(R[7])/1e3:.1f}")
-c3.metric("Mô-men chân cột (kN.m)", f"{abs(R[2])/1e3:.1f} / {abs(R[8])/1e3:.1f}")
-c4.metric("Tỷ số lớn nhất", f"{df_res['Tỷ số'].max():.2f}")
-
-scale = st.slider("Hệ số phóng đại biến dạng", 5, 200, 40)
-fig, ax = plt.subplots(figsize=(10, 4.5))
-for n1, n2, *_ in elems:
-    ax.plot([nodes[n1,0], nodes[n2,0]], [nodes[n1,1], nodes[n2,1]], "--", color="gray", lw=1)
-    x1d, y1d = nodes[n1,0] + u[3*n1]*scale, nodes[n1,1] + u[3*n1+1]*scale
-    x2d, y2d = nodes[n2,0] + u[3*n2]*scale, nodes[n2,1] + u[3*n2+1]*scale
-    ax.plot([x1d, x2d], [y1d, y2d], "-", color="#1f77b4", lw=2)
-ax.set_aspect("equal", adjustable="datalim")
-ax.grid(True, linestyle=":")
-ax.set_xlabel("X (m)"); ax.set_ylabel("Z (m)")
-st.pyplot(fig)
-
-st.dataframe(df_res, use_container_width=True)
-
-buf = io.BytesIO()
-with pd.ExcelWriter(buf, engine="openpyxl") as w:
-    df_res.to_excel(w, sheet_name="Ket_qua", index=False)
-st.download_button("Tải Excel (.xlsx)", buf.getvalue(), "ket_qua_vi_keo.xlsx")
+    for i in range
